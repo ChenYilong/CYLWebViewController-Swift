@@ -5,7 +5,7 @@ made for Swift Package Manager (SwiftPM). It holds `Package.swift`, the library 
 so adding it to a project downloads the Swift package, not the Android, Flutter, React Native, HarmonyOS and Mini Program sources of the whole repository. Do not edit it: every file is replaced when the mirror is
 synced (`scripts/sync-spm-mirror.sh` in the source repository). Issues and pull requests belong to the source repository.
 
-This copy: branch `master`, source commit `7f1a35f25b461b58ce933cbffeb6276a5649acef`.
+This copy: branch `master`, source commit `9082cc442d2033d88e078ff0b7f6bf7315fb7a56`.
 
 ```swift
 dependencies: [
@@ -18,7 +18,7 @@ targets: [
 ]
 ```
 
-Use `revision:` (a tag name works), not `from:`: this package depends on packages by revision, and SwiftPM refuses a version-resolved package with revision-based dependencies. iOS 17 or later; Swift tools 6.1 (Xcode 16.3) or later. The optional product `CYLWebViewControllerCronet` adds the Cronet binary (about 20 MB); leave it out unless you need it.
+Use `revision:` (a tag name works, for example `1.101.2`), not `from:`: this package depends on packages by revision, and SwiftPM refuses a version-resolved package with revision-based dependencies. iOS 17 or later; Swift tools 6.1 (Xcode 16.3) or later. The optional product `CYLWebViewControllerCronet` adds the Cronet binary (about 20 MB); leave it out unless you need it.
 
 ## Integrate with the agent skills
 
