@@ -1,0 +1,514 @@
+//
+//  CYLWebViewTestSupport.swift
+//  CYLWebViewControllerTests
+//
+//  [EN] Shared helpers: a navigation waiter, a JavaScript evaluator, a local HTTP server and a spy URLProtocol.
+//  [CN] 公共辅助：导航等待、JavaScript 求值、本地 HTTP 服务与用于观察的 URLProtocol。
+//
+
+import WebKit
+import XCTest
+@testable import CYLWebViewController
+
+/// [EN] Fulfils an expectation when a navigation finishes or fails.
+/// [CN] 导航完成或失败时完成 expectation。
+final class CYLNavigationWaiter: NSObject, WKNavigationDelegate {
+    var expectation: XCTestExpectation?
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        expectation?.fulfill()
+        expectation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        // [EN] A navigation that `loadPage` cancelled to try again is not a failure. [CN] `loadPage` 为重试而取消的导航不算失败。
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        XCTFail("\(error)")
+        expectation?.fulfill()
+        expectation = nil
+    }
+}
+
+/// [EN] Starts WebKit once per test run. On a simulator that has just booted (the hosted CI runner, run 48948761425)
+///      the first page loads of a run do not finish for several minutes: each of the first three tests used up its 4
+///      attempts and failed, and the tests after them passed in seconds. This loads one page from a local server
+///      before the first test web view is made, with a new web view every 20 seconds or after a failure, for 15
+///      minutes at most; the tests start when a load has finished. The stall happens in a plain `WKWebView`, before
+///      any library code runs.
+/// [CN] 每次测试运行只启动一次 WebKit。在刚启动的模拟器上（托管 CI runner，运行 48948761425），一次运行中最初的页面加载
+///      在几分钟内无法完成：前三个测试各自用完 4 次尝试后失败，之后的测试几秒内通过。这里在创建第一个测试 WebView 之前
+///      从本地服务加载一个页面，每 20 秒或失败后换一个新的 WebView，最多 15 分钟；有一次加载完成后测试才开始。
+///      停滞发生在普通的 `WKWebView` 中，早于任何库代码。
+enum CYLWebKitWarmUp {
+    private static var done = false
+
+    private final class Delegate: NSObject, WKNavigationDelegate {
+        var finished = false
+        var failed = false
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished = true }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            failed = true
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed = true }
+    }
+
+    static func runOnce() {
+        guard !done else { return }
+        done = true
+        let server = CYLLocalHTTPServer()
+        guard server.start(), let url = URL(string: "http://127.0.0.1:\(server.port)/page") else { return }
+        let delegate = Delegate()
+        var webViews: [WKWebView] = []
+        let start = Date()
+        let deadline = Date(timeIntervalSinceNow: 900)
+        var attemptEnd = Date.distantPast
+        while !delegate.finished, deadline.timeIntervalSinceNow > 0 {
+            if delegate.failed || attemptEnd.timeIntervalSinceNow <= 0 {
+                delegate.failed = false
+                attemptEnd = Date(timeIntervalSinceNow: 20)
+                let webView = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+                webView.navigationDelegate = delegate
+                webView.load(URLRequest(url: url))
+                webViews.append(webView)
+            }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        }
+        print("CYLWebKitWarmUp: finished=\(delegate.finished) attempts=\(webViews.count) seconds=\(Int(Date().timeIntervalSince(start)))")
+        webViews.forEach { $0.navigationDelegate = nil }
+        server.stop()
+    }
+}
+
+extension XCTestCase {
+    /// [EN] Loads a page and waits for it. A first load on a cold WebKit network process can stall for a long time on a hosted CI
+    ///      runner (run 48930761142: 30 s timeouts at the first test of two classes), so it is cancelled and repeated a few times.
+    /// [CN] 加载页面并等待完成。托管 CI runner 上 WebKit 网络进程冷启动后的第一次加载可能长时间停滞（运行 48930761142：两个类的第一个测试
+    ///      各超时 30 秒），因此取消并重试几次。
+    func loadPage(_ url: URL, in webView: WKWebView, waiter: CYLNavigationWaiter, attempts: Int = 4, timeout: TimeInterval = 20) {
+        for attempt in 1...attempts {
+            let page = expectation(description: "page, attempt \(attempt)")
+            waiter.expectation = page
+            webView.load(URLRequest(url: url))
+            if XCTWaiter().wait(for: [page], timeout: timeout) == .completed { return }
+            waiter.expectation = nil
+            webView.stopLoading()
+        }
+        XCTFail("the page \(url) did not load in \(attempts) attempts")
+    }
+
+    func makeWebView() -> CYLWebView {
+        CYLWebKitWarmUp.runOnce()
+        return CYLWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: WKWebViewConfiguration())
+    }
+
+    func loadHTML(_ html: String, baseURL: String, in webView: WKWebView, waiter: CYLNavigationWaiter) {
+        waiter.expectation = expectation(description: html)
+        webView.navigationDelegate = waiter
+        webView.loadHTMLString(html, baseURL: URL(string: baseURL))
+        // [EN] The first page load of a test run starts the WebContent process; on a loaded Mac that took over 30 s.
+        // [CN] 一次测试运行中的首次页面加载会启动 WebContent 进程；在高负载的 Mac 上曾超过 30 秒。
+        waitForExpectations(timeout: 120)
+    }
+
+    @discardableResult
+    func evaluate(_ script: String, in webView: WKWebView) -> Any? {
+        var value: Any?
+        let done = expectation(description: script)
+        webView.evaluateJavaScript(script) { result, error in
+            XCTAssertNil(error, "\(String(describing: error))")
+            value = result
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 20)
+        return value
+    }
+}
+
+/// [EN] Takes no request; it only records what WebKit hands to URLProtocol.
+/// [CN] 不接管任何请求，只记录 WebKit 交给 URLProtocol 的 URL。
+final class CYLSpyURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var urls: [String] = []
+
+    static func reset() {
+        lock.lock()
+        urls.removeAll()
+        lock.unlock()
+    }
+
+    static var seenURLs: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls
+    }
+
+    static func sawPath(_ path: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls.contains { $0.contains(path) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        lock.lock()
+        urls.append(request.url?.absoluteString ?? "")
+        lock.unlock()
+        return false
+    }
+}
+
+/// [EN] A small HTTP/1.1 server on 127.0.0.1 (BSD sockets). Routes: /page, /dir/page, /echo, /tall, /landing, /r302, /r307, /r307c, /setc, /delc, /emptyc, /cookies, /syncpage, /app, /idp/login, /app/ticket, /app/home, /idp/login/check, /slow, /json, /hold, /poster, /cookieframe, /cached.js, /nocache.js, /usecached, /prefetch.
+///      While `answersCORSForEveryRoute` is on (the default), a request with an `Origin` header gets the CORS headers and
+///      an OPTIONS is answered as an allowed preflight. For the origin rules a second server, with the switch off, is
+///      another origin (its port differs) and answers per route: /cors, /credcors, /auth, /rauth (to `redirectOrigin`),
+///      /pf, /pfno, /bin; any other route there sends no CORS header.
+/// [CN] 127.0.0.1 上的小型 HTTP/1.1 服务（BSD socket）。路由：/page、/dir/page、/echo、/tall、/landing、/r302、/r307、/r307c、/setc、/delc、/emptyc、/cookies、/syncpage、/app、/idp/login、/app/ticket、/app/home、/idp/login/check、/slow、/json、/hold、/poster、/cookieframe、/cached.js、/nocache.js、/usecached、/prefetch。
+///      `answersCORSForEveryRoute` 开启时（默认），带 `Origin` 头的请求会得到 CORS 头，OPTIONS 按允许的预检应答。
+///      用于源规则的第二个服务关闭该开关，端口不同，即为另一个源，按路由应答：/cors、/credcors、/auth、/rauth（到 `redirectOrigin`）、
+///      /pf、/pfno、/bin；那里的其他路由不发送 CORS 头。
+final class CYLLocalHTTPServer {
+    private(set) var port: UInt16 = 0
+    /// [EN] Every route answers CORS (the asking origin, with credentials) and every preflight is allowed. Off for the
+    ///      origin-rule tests, whose routes give their own answers and whose other routes must refuse another origin.
+    /// [CN] 每个路由都应答 CORS（发起请求的源，允许凭据），每个预检都被允许。源规则测试关闭它：其路由自行应答，其他路由必须拒绝其他源。
+    var answersCORSForEveryRoute = true
+    /// [EN] Where /rauth redirects to ("http://127.0.0.1:port"). [CN] /rauth 重定向的目标（"http://127.0.0.1:port"）。
+    var redirectOrigin = ""
+    private var listenSocket: Int32 = -1
+    // [EN] Signalled when the accept loop has ended, so `stop()` can wait for it before the descriptor is freed.
+    // [CN] accept 循环结束时发出信号，`stop()` 在释放描述符前等待它。
+    private let acceptLoopEnded = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    private var recordedHeads: [String] = []
+    private var active = 0
+    private var peak = 0
+
+    /// [EN] The most requests that were being served at one moment. [CN] 同一时刻正在处理的请求数的最大值。
+    var peakConcurrentRequests: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peak
+    }
+
+    /// [EN] The request line and headers of every request, as sent. [CN] 每个请求的请求行与请求头，原样记录。
+    var heads: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedHeads
+    }
+
+    /// [EN] The `Cookie` header of the first request whose request line starts with `prefix` ("" when it has none;
+    ///      nil when there is no such request).
+    /// [CN] 请求行以 `prefix` 开头的第一个请求的 `Cookie` 头（没有该头时为 ""；没有这样的请求时为 nil）。
+    func cookieHeader(ofRequest prefix: String) -> String? {
+        guard let head = heads.first(where: { $0.hasPrefix(prefix) }) else { return nil }
+        for line in head.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("cookie:") {
+            return line.dropFirst(7).trimmingCharacters(in: .whitespaces)
+        }
+        return ""
+    }
+
+    /// [EN] One entry per request: "METHOD path|body". [CN] 每个请求一条记录："METHOD path|body"。
+    var requests: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func start() -> Bool {
+        listenSocket = socket(AF_INET, SOCK_STREAM, 0)
+        guard listenSocket >= 0 else { return false }
+        var yes: Int32 = 1
+        setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        address.sin_port = 0
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listenSocket, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0, listen(listenSocket, 16) == 0 else {
+            close(listenSocket)
+            listenSocket = -1
+            return false
+        }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(listenSocket, $0, &length) }
+        }
+        port = UInt16(bigEndian: address.sin_port)
+        let listening = listenSocket
+        let loopEnded = acceptLoopEnded
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer { loopEnded.signal() }
+            while true {
+                let client = accept(listening, nil, nil)
+                if client < 0 { break }
+                var noSigPipe: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self?.serve(client)
+                    close(client)
+                }
+            }
+        }
+        return true
+    }
+
+    /// [EN] `close` alone does not reliably wake a thread blocked in `accept` on Darwin, and the next test's server
+    ///      usually gets the same descriptor number: the old loop then took its connections and closed them without an
+    ///      answer, so a page "did not load". `shutdown` wakes the loop, and the descriptor is closed only after the
+    ///      loop has ended.
+    /// [CN] 在 Darwin 上只调用 `close` 不能可靠地唤醒阻塞在 `accept` 中的线程，而下一个测试的服务通常拿到相同的描述符
+    ///      编号：旧循环会抢走它的连接并直接关闭，页面因此“无法加载”。`shutdown` 唤醒循环，循环结束后才关闭描述符。
+    func stop() {
+        guard listenSocket >= 0 else { return }
+        shutdown(listenSocket, SHUT_RDWR)
+        _ = acceptLoopEnded.wait(timeout: .now() + 5)
+        close(listenSocket)
+        listenSocket = -1
+    }
+
+    private func serve(_ client: Int32) {
+        var data = Data()
+        let separator = Data("\r\n\r\n".utf8)
+        var headerEnd: Range<Data.Index>?
+        var contentLength = 0
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            if let end = headerEnd, data.count >= end.upperBound + contentLength { break }
+            let count = recv(client, &buffer, buffer.count, 0)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+            if headerEnd == nil, let end = data.range(of: separator) {
+                headerEnd = end
+                let head = String(decoding: data[..<end.lowerBound], as: UTF8.self)
+                for line in head.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("content-length:") {
+                    contentLength = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                }
+            }
+        }
+        guard let end = headerEnd else { return }
+        let head = String(decoding: data[..<end.lowerBound], as: UTF8.self)
+        let requestLine = (head.components(separatedBy: "\r\n").first ?? "").components(separatedBy: " ")
+        guard requestLine.count >= 2 else { return }
+        let method = requestLine[0]
+        let path = requestLine[1].components(separatedBy: "?").first ?? ""
+        let query = requestLine[1].components(separatedBy: "?").dropFirst().joined(separator: "?")
+        let body = String(decoding: data[end.upperBound...], as: UTF8.self)
+        var headers = [String: String]()
+        for line in head.components(separatedBy: "\r\n").dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        lock.lock()
+        recorded.append("\(method) \(path)|\(body)")
+        recordedHeads.append(head)
+        active += 1
+        peak = max(peak, active)
+        lock.unlock()
+        defer {
+            lock.lock()
+            active -= 1
+            lock.unlock()
+        }
+
+        var status = "200 OK"
+        var extraHeaders = ""
+        var responseBody = ""
+        var cacheControl = "no-store"
+        func header(_ name: String) -> String? {
+            for line in head.components(separatedBy: "\r\n") where line.lowercased().hasPrefix(name.lowercased() + ":") {
+                return line.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces)
+            }
+            return nil
+        }
+        // [EN] CORS: the other origin of the tests is the same server under the name `localhost` (or a sandboxed frame);
+        //      the origin-rule tests turn this off on their second server (`answersCORSForEveryRoute`).
+        // [CN] CORS：测试中的另一个来源是同一服务的 `localhost` 名称（或 sandbox 框架）；源规则测试在第二个服务上关闭它
+        //      （`answersCORSForEveryRoute`）。
+        let answersCORS = answersCORSForEveryRoute
+        if answersCORS, let origin = header("Origin") {
+            extraHeaders += "Access-Control-Allow-Origin: \(origin)\r\nAccess-Control-Allow-Credentials: true\r\n"
+        }
+        if answersCORS, method == "OPTIONS", header("Access-Control-Request-Method") != nil {
+            extraHeaders += "Access-Control-Allow-Methods: GET, POST, PUT, DELETE\r\n"
+                + "Access-Control-Allow-Headers: \(header("Access-Control-Request-Headers") ?? "*")\r\nAccess-Control-Max-Age: 0\r\n"
+            sendResponse(client, status: "204 No Content", cacheControl: cacheControl, extraHeaders: extraHeaders, body: Data())
+            return
+        }
+        var binaryBody: Data?
+        var contentType = "text/html; charset=utf-8"
+        switch path {
+        case "/hold":
+            // [EN] Answers after half a second, so parallel requests overlap. [CN] 半秒后应答，使并行请求互相重叠。
+            Thread.sleep(forTimeInterval: 0.5)
+            responseBody = "held"
+        case "/cached.js":
+            cacheControl = "public, max-age=3600"
+            extraHeaders += "Content-Type-Override: js\r\n"
+            responseBody = "window.cylCached = (window.cylCached || 0) + 1;"
+        case "/nocache.js":
+            // [EN] `no-cache`: stored, but checked with the server before every use. [CN] `no-cache`：可存储，但每次使用前都要向服务端校验。
+            cacheControl = "no-cache"
+            extraHeaders += "ETag: \"v1\"\r\n"
+            if header("If-None-Match") != nil {
+                sendResponse(client, status: "304 Not Modified", cacheControl: cacheControl, extraHeaders: extraHeaders, body: Data())
+                return
+            }
+            responseBody = "window.cylNoCache = (window.cylNoCache || 0) + 1;"
+        case "/poster":
+            // [EN] A page for an iframe: it posts to the 127.0.0.1 origin and tells its parent the answer.
+            // [CN] 用于 iframe 的页面：向 127.0.0.1 来源发送 POST，并把应答告诉父页面。
+            responseBody = """
+            <html><body><script>
+            var x = new XMLHttpRequest(); x.open('POST', 'http://127.0.0.1:\(port)/echo', true);
+            x.onloadend = function () { parent.postMessage(x.status + ':' + x.responseText, '*'); };
+            x.send('a=frame');
+            </script>poster</body></html>
+            """
+        case "/cookieframe":
+            // [EN] A page for an iframe: it sets a cookie without a domain and a path. [CN] 用于 iframe 的页面：设置不带 domain 与 path 的 cookie。
+            responseBody = "<html><body><script>document.cookie = 'cylFrame=1'; parent.postMessage('set', '*');</script>frame</body></html>"
+        case "/usecached":
+            responseBody = "<html><head><script src='/cached.js'></script><script src='/nocache.js'></script></head><body>use</body></html>"
+        case "/prefetch":
+            responseBody = "<html><head><link rel='prefetch' href='/cached.js'><link rel='preload' as='script' href='/nocache.js'></head><body>prefetch</body></html>"
+        case "/page", "/dir/page":
+            responseBody = "<html><head><title>page</title></head><body>page</body></html>"
+        case "/echo":
+            responseBody = "echo:\(method):\(body)"
+        case "/tall":
+            // [EN] A page 3000 px high. [CN] 高 3000 px 的页面。
+            responseBody = "<html><head><meta name='viewport' content='width=device-width'></head><body style='margin:0'><div style='height:3000px'>tall</div></body></html>"
+        case "/landing":
+            responseBody = "landing:\(method):\(body)"
+        case "/r302":
+            status = "302 Found"
+            extraHeaders = "Location: /landing\r\nSet-Cookie: cyl302=1; Path=/\r\n"
+        case "/r307":
+            status = "307 Temporary Redirect"
+            extraHeaders = "Location: /echo\r\n"
+        case "/r307c":
+            status = "307 Temporary Redirect"
+            extraHeaders = "Location: /echo\r\nSet-Cookie: cyl307=1; Path=/\r\n"
+        case "/setc":
+            extraHeaders = "Set-Cookie: cylDel=1; Path=/\r\n"
+            responseBody = "set"
+        case "/delc":
+            // [EN] Deletes the cookie. [CN] 删除该 cookie。
+            extraHeaders = "Set-Cookie: cylDel=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+            responseBody = "deleted"
+        case "/emptyc":
+            // [EN] Keeps the cookie with an empty value. [CN] 保留该 cookie，值为空。
+            extraHeaders = "Set-Cookie: cylDel=; Path=/\r\n"
+            responseBody = "emptied"
+        case "/cookies":
+            // [EN] Answers with the Cookie header of the request. [CN] 应答内容为请求的 Cookie 头。
+            var cookieHeader = ""
+            for line in head.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("cookie:") {
+                cookieHeader = line.dropFirst(7).trimmingCharacters(in: .whitespaces)
+            }
+            responseBody = "cookies:\(cookieHeader)"
+        case "/syncpage":
+            // [EN] A page whose inline script sends synchronous GETs while the page is parsed (absolute and relative URL).
+            // [CN] 页面内联脚本在解析期间发送同步 GET（绝对与相对 URL）。
+            responseBody = """
+            <html><body><script>
+            var a = new XMLHttpRequest(); a.open('GET', 'http://127.0.0.1:\(port)/echo', false); a.send();
+            var b = new XMLHttpRequest(); b.open('GET', '/echo', false); b.send();
+            window.cylParseTime = a.responseText + '|' + b.responseText;
+            </script>sync</body></html>
+            """
+        // [EN] A login chain over two host names (127.0.0.1 = the app's site, localhost = the identity provider).
+        // [CN] 跨两个主机名的登录链（127.0.0.1 = 业务站点，localhost = 身份提供方）。
+        case "/app":
+            status = "302 Found"
+            extraHeaders = "Location: http://localhost:\(port)/idp/login\r\n"
+        case "/idp/login":
+            if method == "GET" {
+                extraHeaders = "Set-Cookie: cylSess=1; Path=/idp; HttpOnly\r\n"
+                responseBody = "<html><body>login</body></html>"
+            } else {
+                var code = "302"
+                for pair in query.components(separatedBy: "&") where pair.hasPrefix("s=") { code = String(pair.dropFirst(2).prefix(3)) }
+                status = "\(code) Redirect"
+                let location = query.contains("to=same") ? "/idp/login/check" : "http://127.0.0.1:\(port)/app/ticket"
+                extraHeaders = "Location: \(location)\r\n"
+                    + "Set-Cookie: cylTicket=1; Path=/idp/; HttpOnly; Expires=Wed, 01 Jan 2031 00:00:00 GMT\r\n"
+                    + "Set-Cookie: cylProxy=1; Path=/; HttpOnly; Max-Age=3600\r\n"
+                    + "Set-Cookie: cylSecure=1; Path=/; Secure\r\n"
+            }
+        case "/app/ticket":
+            status = "303 See Other"
+            extraHeaders = "Location: /app/home\r\nSet-Cookie: cylApp=1; Path=/; HttpOnly\r\n"
+        case "/app/home":
+            responseBody = "<html><body>home</body></html>"
+        case "/idp/login/check":
+            var cookieHeader = ""
+            for line in head.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("cookie:") {
+                cookieHeader = line.dropFirst(7).trimmingCharacters(in: .whitespaces)
+            }
+            responseBody = "<html><body>cookies:\(cookieHeader)</body></html>"
+        case "/slow":
+            // [EN] Answers after 3 seconds: for the timeout and abort tests. [CN] 3 秒后应答：用于超时与中止测试。
+            Thread.sleep(forTimeInterval: 3)
+            responseBody = "slow"
+        case "/json":
+            extraHeaders = "X-CYL-Trace: json-1\r\n"
+            responseBody = "{\"a\":[1,2]}"
+        case "/cors":
+            extraHeaders = "Access-Control-Allow-Origin: *\r\n"
+            responseBody = "cors:cookie=\(headers["cookie"] ?? "")"
+        case "/credcors":
+            // [EN] Allows the asking origin with credentials. [CN] 允许发起请求的源携带凭据。
+            extraHeaders = "Access-Control-Allow-Origin: \(headers["origin"] ?? "")\r\nAccess-Control-Allow-Credentials: true\r\n"
+            responseBody = "credcors:cookie=\(headers["cookie"] ?? "")"
+        case "/auth":
+            extraHeaders = "Access-Control-Allow-Origin: *\r\n"
+            responseBody = "auth=\(headers["authorization"] ?? "")"
+        case "/rauth":
+            status = "302 Found"
+            extraHeaders = "Location: \(redirectOrigin)/auth\r\n"
+        case "/pf":
+            extraHeaders = "Access-Control-Allow-Origin: *\r\n"
+            if method == "OPTIONS" {
+                extraHeaders += "Access-Control-Allow-Methods: PUT, DELETE\r\nAccess-Control-Allow-Headers: X-Test, Content-Type\r\n"
+            } else {
+                responseBody = "pf:\(method):\(body)"
+            }
+        case "/pfno":
+            extraHeaders = "Access-Control-Allow-Origin: *\r\n"
+            responseBody = method == "OPTIONS" ? "" : "reached"
+        case "/bin":
+            contentType = "application/octet-stream"
+            binaryBody = Data((0..<256).map { UInt8($0) })
+        default:
+            status = "404 Not Found"
+        }
+        if extraHeaders.contains("Content-Type-Override: js") {
+            contentType = "application/javascript"
+        }
+        sendResponse(client, status: status, cacheControl: cacheControl, contentType: contentType, extraHeaders: extraHeaders,
+                     body: binaryBody ?? Data(responseBody.utf8))
+    }
+
+    private func sendResponse(_ client: Int32, status: String, cacheControl: String, contentType: String = "text/html; charset=utf-8",
+                              extraHeaders: String, body bodyData: Data) {
+        var response = Data("HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(bodyData.count)\r\nCache-Control: \(cacheControl)\r\nConnection: close\r\n\(extraHeaders)\r\n".utf8)
+        response.append(bodyData)
+        response.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var sent = 0
+            while sent < bytes.count {
+                let count = send(client, bytes.baseAddress?.advanced(by: sent), bytes.count - sent, 0)
+                if count <= 0 { break }
+                sent += count
+            }
+        }
+    }
+}

@@ -1,0 +1,75 @@
+// swift-tools-version:6.1
+
+import PackageDescription
+
+// [EN] CYLWebViewController: a WKWebView JSBridge with Ajax / Fetch / form body hooks, Cookie sync and a web view pool.
+//      Includes MIT licensed code; see LICENSE.
+// [CN] CYLWebViewController：WKWebView JSBridge，带 Ajax / Fetch / 表单 body hook、Cookie 同步与 WebView 复用池。
+//      包含 MIT 协议代码；见 LICENSE。
+let package = Package(
+    name: "CYLWebViewController",
+    platforms: [
+        .iOS(.v17),
+    ],
+    products: [
+        .library(name: "CYLWebViewController", targets: ["CYLWebViewController"]),
+        // [EN] Optional: Cronet (our CYLCURLNetworking) as the network stack of the requests the JavaScript bridge takes
+        //      over (adds the Cronet binary, about 20 MB). [CN] 可选：把 Cronet（我们的 CYLCURLNetworking）作为 JavaScript 桥所接管
+        //      请求的网络栈（会带入约 20 MB 的 Cronet 二进制）。
+        .library(name: "CYLWebViewControllerCronet", targets: ["CYLWebViewControllerCronet"]),
+    ],
+    dependencies: [
+        // [EN] The flat tab bar of the browser (`traits: []`: no Lottie) and the address field. CYLSearch from 0.1.5: the
+        //      address bar is in the navigation bar by default since then.
+        // [CN] 浏览器的扁平 TabBar（`traits: []`：不带 Lottie）与地址栏。CYLSearch 从 0.1.5 起：地址栏默认位于导航栏。
+        .package(url: "https://github.com/ChenYilong/CYLTabBarController-Swift.git", from: "1.101.2", traits: []),
+        // [EN] TODO: by version again once CYLSearch tags 0.1.6 (its pull requests 67, 68 and 69 are merged: 0f06d696).
+        // [CN] TODO：CYLSearch 发布 0.1.6（其 PR 67、68、69 已合并：0f06d696）后改回按版本号。
+        .package(url: "https://github.com/ChenYilong/CYLSearchViewController.git", revision: "0f06d696620c00bd4c2dc302531fe1dfe9a06d25"),
+        // [EN] Owner, 2026-12-15 (amends lifecycle rule 6): our own network library, only its `CYLLocalProxy` product
+        //      (HTTPDNS for the WebView; no Cronet binary). TODO: by version once CYLCURLNetworking tags one.
+        // [CN] 所有者 2026-12-15（修订 lifecycle 规则 6）：我们自己的网络库，仅用其 `CYLLocalProxy` 产品（WebView 的 HTTPDNS，
+        //      不含 Cronet 二进制）。TODO：CYLCURLNetworking 发布版本号后改按版本。
+        .package(url: "https://github.com/ChenYilong/CYLCURLNetworking.git", revision: "2358b7bdbdffe733df8b2b5f5b95e96836c324b1"),
+    ],
+    targets: [
+        .target(
+            name: "CYLWebViewController",
+            dependencies: [
+                .product(name: "CYLLocalProxy", package: "CYLCURLNetworking"),
+                .product(name: "CYLTabBarController", package: "CYLTabBarController-Swift"),
+                .product(name: "CYLSearchViewController", package: "CYLSearchViewController"),
+            ],
+            path: "Sources/CYLWebViewController",
+            // [EN] The two JavaScript files built from `TS/src` (`npm run build` in `TS/`); loaded through `Bundle.module`.
+            // [CN] 由 `TS/src` 构建的两个 JavaScript 文件（在 `TS/` 中运行 `npm run build`）；通过 `Bundle.module` 加载。
+            // [EN] `CYLJSBridgeAJAXProtocolHook.js` is the bridge script of the other platforms (scripts/sync-bridge-js.js);
+            //      iOS loads `CYLJSBridgeAJAXHook.js` only. [CN] `CYLJSBridgeAJAXProtocolHook.js` 是其他平台的桥接脚本
+            //      （scripts/sync-bridge-js.js）；iOS 只加载 `CYLJSBridgeAJAXHook.js`。
+            exclude: ["Resources/CYLJSBridgeAJAXProtocolHook.js"],
+            resources: [.copy("Resources/CYLJSBridgeAJAXHook.js")]
+        ),
+        .target(
+            name: "CYLWebViewControllerCronet",
+            dependencies: [
+                "CYLWebViewController",
+                .product(name: "CYLCronet", package: "CYLCURLNetworking"),
+            ],
+            path: "Sources/CYLWebViewControllerCronet"
+        ),
+        .testTarget(
+            name: "CYLWebViewControllerTests",
+            dependencies: ["CYLWebViewController", "CYLWebViewControllerCronet"],
+            path: "Tests/CYLWebViewControllerTests"
+        ),
+        // [EN] One Objective-C test: an Objective-C caller of the Swift package (class names and selectors unchanged).
+        // [CN] 一个 Objective-C 测试：以 Objective-C 调用该 Swift Package（类名与 selector 保持不变）。
+        .testTarget(
+            name: "CYLWebViewControllerObjCTests",
+            dependencies: ["CYLWebViewController"],
+            path: "Tests/CYLWebViewControllerObjCTests"
+        ),
+    ],
+    // [EN] Tools 6.1 is needed for `traits`; the sources stay in Swift 5 mode. [CN] `traits` 需要 6.1；源码仍用 Swift 5 语言模式。
+    swiftLanguageModes: [.v5]
+)
