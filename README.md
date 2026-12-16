@@ -5,7 +5,7 @@ made for Swift Package Manager (SwiftPM). It holds `Package.swift`, the library 
 so adding it to a project downloads the Swift package, not the Android, Flutter, React Native, HarmonyOS and Mini Program sources of the whole repository. Do not edit it: every file is replaced when the mirror is
 synced (`scripts/sync-spm-mirror.sh` in the source repository). Issues and pull requests belong to the source repository.
 
-This copy: branch `master`, source commit `555d3f33c9c9ef6bbbd79456c21d129808a42b05`.
+This copy: branch `master`, source commit `7f1a35f25b461b58ce933cbffeb6276a5649acef`.
 
 ```swift
 dependencies: [
